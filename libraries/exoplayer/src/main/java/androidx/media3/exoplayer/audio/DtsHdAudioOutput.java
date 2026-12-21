@@ -21,6 +21,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import androidx.annotation.Nullable;
+import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
 import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.Log;
@@ -33,7 +34,39 @@ import androidx.media3.exoplayer.audio.AudioTrackAudioOutput.CapabilityChangeLis
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 
+/**
+ * An {@link AudioOutput} that passes DTS-HD through as IEC 61937 Type IV bursts, typically using an
+ * {@link AudioTrack} with {@link AudioFormat#ENCODING_IEC61937}.
+ *
+ * <p>Incoming DTS-HD access units written to this output are parsed for their DTS core sync word,
+ * sample block count, frame size, and any trailing extension substream (ExSS) frames, then packed
+ * into IEC 61937 {@link DtsPacket} bursts and zero-padded to the full IEC 61937 burst period for
+ * the stream sample rate and sample block count. Malformed or truncated access units discard the
+ * remainder of the input buffer.
+ *
+ * <p>If the wrapped {@link AudioOutput} cannot immediately accept a burst or padding write, {@link
+ * #write(ByteBuffer, int, long)} preserves progress within the current access unit and zero-padding
+ * buffer and returns {@code false} so the caller can retry with the same buffer. On {@link
+ * #stop()}, any remaining bytes in the pending {@link DtsPacket} are written to the wrapped output
+ * before resetting state and delegating to {@code super.stop()}.
+ *
+ * <p>When created via {@link #create(OutputConfig, CapabilityChangeListener, Clock)}, the IEC 61937
+ * {@link AudioTrack} runs as an 8-channel, 16-bit stream at 192 kHz (for 48 kHz-based streams) or
+ * 176.4 kHz (for 44.1 kHz-based streams), driven through an {@link AudioTrackAudioOutput}
+ * configured as 8-channel 16-bit PCM so that position tracking works on the IEC 61937 frame count.
+ * Towards the caller, this output reports the DTS-HD stream sample rate and scales {@link
+ * #getBufferSizeInFrames()} accordingly.
+ *
+ * <p>Tunneling is supported if the device accepts {@link
+ * android.media.AudioAttributes#FLAG_HW_AV_SYNC} on an IEC 61937 track. Presentation timestamps for
+ * outgoing bursts and padding chunks are derived from the first input buffer's timestamp plus the
+ * elapsed duration of IEC 61937 bytes written so far. Offload is not supported.
+ *
+ * <p>Requires API 24 for {@link AudioFormat#ENCODING_IEC61937}. Multi-channel (8-channel) IEC 61937
+ * output support depends on the platform and device.
+ */
 public final class DtsHdAudioOutput extends ForwardingAudioOutput {
+
   private static final String TAG = "DtsHdAudioOutput";
 
   private static final int DTS_SYNC = 0x7FFE8001;
@@ -59,6 +92,18 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
         .build();
   }
 
+  /**
+   * Creates an instance, including its 8-channel IEC 61937 {@link AudioTrack}.
+   *
+   * @param dtsHdConfig              The output configuration for the DTS-HD stream, with {@link
+   *                                 OutputConfig#encoding} set to {@link C#ENCODING_DTS_HD} and {@link OutputConfig#sampleRate}
+   *                                 set to the DTS-HD sample rate (a multiple of 48,000 Hz or 44,100 Hz).
+   * @param capabilityChangeListener An optional {@link CapabilityChangeListener}.
+   * @param clock                    The {@link Clock}.
+   * @return A newly initialized {@link DtsHdAudioOutput}.
+   * @throws InitializationException If the underlying {@link AudioTrack} cannot be created or
+   *                                 initialized.
+   */
   public static DtsHdAudioOutput create(
       OutputConfig dtsHdConfig,
       @Nullable CapabilityChangeListener capabilityChangeListener,
@@ -142,6 +187,12 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
   // we have encountered this access unit and we need to call processTiming().
   private int accessUnitWritten = ACCESS_UNIT_NEW;
 
+  /**
+   * Creates an instance wrapping an existing IEC 61937 {@link AudioOutput}.
+   *
+   * @param audioOutput The underlying 8-channel, 16-bit IEC 61937 {@link AudioOutput}.
+   * @param frequency   The DTS-HD stream sample rate in Hz (for example, 48,000 or 96,000).
+   */
   public DtsHdAudioOutput(AudioOutput audioOutput, int frequency) {
     super(audioOutput);
     passthroughOutput = audioOutput;
@@ -150,6 +201,15 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
     zeroBuffer.limit(zeroBuffer.position());
   }
 
+  /**
+   * Writes zero-padding bytes to {@link #passthroughOutput} until {@link #dataBurstRemaining}
+   * reaches zero, preserving any partially written {@link #zeroBuffer} state across retries.
+   *
+   * @return {@code true} if all remaining padding bytes for the current burst period were written,
+   * or {@code false} if {@link #passthroughOutput} could not accept more data and the caller
+   * should retry later.
+   * @throws WriteException If an error occurs while writing to {@link #passthroughOutput}.
+   */
   private boolean writePadding() throws WriteException {
     while (dataBurstRemaining > 0) {
       if (!zeroBuffer.hasRemaining()) {
@@ -173,7 +233,17 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
     return basePtsUs + Util.scaleLargeTimestamp(bytesWritten, C.MICROS_PER_SECOND, bytesPerSecond);
   }
 
-
+  /**
+   * Packs {@code accessUnitBuffer} into one or more IEC 61937 bursts via {@link #dtsPacket} and
+   * writes each burst to {@link #passthroughOutput}.
+   *
+   * @param accessUnitBuffer A buffer positioned at the remaining bytes of the current DTS-HD access
+   *                         unit.
+   * @return {@code true} if the entire access unit was packed and written, or {@code false} if
+   * {@link #passthroughOutput} could not immediately accept a burst and the caller should retry
+   * later.
+   * @throws WriteException If an error occurs while writing to {@link #passthroughOutput}.
+   */
   private boolean writeAccessUnit(ByteBuffer accessUnitBuffer) throws WriteException {
     ByteBuffer writeBuffer;
     while ((writeBuffer = dtsPacket.append(accessUnitBuffer)).hasRemaining()) {
@@ -188,10 +258,17 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
   }
 
   /**
-   * Limit the workBuffer to the size of the access until starting at position
-   * @param workBuffer
-   * @return
+   * Limits {@code workBuffer} to the single DTS-HD access unit (core frame plus any following
+   * extension substreams) starting at its current position.
+   *
+   * @param workBuffer A big-endian buffer positioned at the start of a DTS core frame. On success,
+   *                   its position is preserved and its limit is set to the end of the access unit.
+   * @return The number of PCM sample blocks in the access unit, or a negative error code ({@code
+   * -1} if fewer than 8 bytes remain, {@code -10} if the DTS core sync word is missing, {@code
+   * -2} or {@code -3} if an extension substream is truncated, or {@code -11} if unexpected
+   * trailing sync bytes follow the access unit).
    */
+  @VisibleForTesting
   int limitToAccessUnit(ByteBuffer workBuffer) {
     final int pos = workBuffer.position();
     final int sampleBlocks;
@@ -239,7 +316,8 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
   }
 
   @Override
-  public boolean write(ByteBuffer buffer, int encodedAccessUnitCount, long presentationTimeUs) throws WriteException {
+  public boolean write(ByteBuffer buffer, int encodedAccessUnitCount, long presentationTimeUs)
+      throws WriteException {
     if (basePtsUs == C.TIME_UNSET) {
       basePtsUs = presentationTimeUs;
     }
@@ -351,6 +429,7 @@ public final class DtsHdAudioOutput extends ForwardingAudioOutput {
   public int getSampleRate() {
     return frequency;
   }
+
   @Override
   public long getBufferSizeInFrames() {
     return Util.scaleLargeValue(

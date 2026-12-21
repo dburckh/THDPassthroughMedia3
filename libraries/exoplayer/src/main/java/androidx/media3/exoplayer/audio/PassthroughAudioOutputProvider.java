@@ -28,17 +28,20 @@ import androidx.media3.common.util.UnstableApi;
 import java.util.Objects;
 
 /**
- * An {@link AudioOutputProvider} that plays Dolby TrueHD through a {@link TrueHdMatAudioOutput},
- * passing it through as IEC 61937 MAT bursts, and delegates all other formats to a wrapped {@link
- * AudioOutputProvider}.
+ * An {@link AudioOutputProvider} that plays Dolby TrueHD through a {@link TrueHdMatAudioOutput}
+ * (as IEC 61937 MAT bursts) and DTS-HD through a {@link DtsHdAudioOutput} (as IEC 61937 Type IV
+ * bursts), delegating all other formats to a wrapped {@link AudioOutputProvider}.
  *
- * <p>Tunneled playback is passed on to the {@link TrueHdMatAudioOutput}.
+ * <p>Tunneled playback is passed on to {@link TrueHdMatAudioOutput} and {@link DtsHdAudioOutput}.
  */
 @UnstableApi
 public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputProvider {
 
-  // This is a hack necessary because I don't have access to the FormatConfig in getOutputConfig()
-  // This is overridden with the correct value in TrueHdMatAudioOutput
+  /**
+   * Sentinel channel mask placed in {@link OutputConfig#channelMask} to indicate IEC 61937
+   * passthrough; overridden with the real IEC 61937 channel mask in {@link TrueHdMatAudioOutput}
+   * and {@link DtsHdAudioOutput}.
+   */
   public static final int CHANNEL_MASK_IEC61937 = -1;
 
   @Nullable
@@ -46,7 +49,7 @@ public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputP
   private Clock clock;
 
   /**
-   * Creates an instance that delegates formats other than TrueHD to an {@link
+   * Creates an instance that delegates formats other than TrueHD and DTS-HD to an {@link
    * AudioTrackAudioOutputProvider}.
    *
    * @param context The {@link Context}.
@@ -58,8 +61,9 @@ public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputP
   /**
    * Creates an instance.
    *
-   * @param context             The {@link Context}.
-   * @param audioOutputProvider The {@link AudioOutputProvider} for formats other than TrueHD.
+   * @param context The {@link Context}.
+   * @param audioOutputProvider The {@link AudioOutputProvider} for formats other than TrueHD and
+   *     DTS-HD.
    */
   public PassthroughAudioOutputProvider(Context context, AudioOutputProvider audioOutputProvider) {
     super(audioOutputProvider);
