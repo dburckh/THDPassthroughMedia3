@@ -38,10 +38,7 @@ import android.media.AudioFormat;
 import androidx.annotation.NonNull;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
-import androidx.media3.common.Format;
-import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackParameters;
-import androidx.media3.exoplayer.audio.AudioOutputProvider.FormatConfig;
 import androidx.media3.exoplayer.audio.AudioOutputProvider.OutputConfig;
 import androidx.media3.test.utils.FakeClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
@@ -117,45 +114,6 @@ public final class TrueHdMatAudioOutputTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> new TrueHdMatAudioOutput(recordingOutput, /* frequency= */ 32_000));
-  }
-
-  @Test
-  public void getOutputConfig_returnsExpectedDefaultAndCustomConfigs() {
-    Format trueHdFormat =
-        new Format.Builder()
-            .setSampleMimeType(MimeTypes.AUDIO_TRUEHD)
-            .setChannelCount(8)
-            .setSampleRate(48_000)
-            .build();
-
-    OutputConfig defaultConfig =
-        TrueHdMatAudioOutput.getOutputConfig(
-            new FormatConfig.Builder(trueHdFormat)
-                .setAudioSessionId(42)
-                .setEnableOffload(true)
-                .setEnablePlaybackParameters(true)
-                .build());
-
-    assertThat(defaultConfig.encoding).isEqualTo(C.ENCODING_DOLBY_TRUEHD);
-    assertThat(defaultConfig.sampleRate).isEqualTo(48_000);
-    assertThat(defaultConfig.channelMask).isEqualTo(TrueHdMatAudioOutput.CHANNEL_MASK_IEC61937);
-    assertThat(defaultConfig.bufferSize).isEqualTo(12 * TrueHdMatAudioOutput.IEC_61937_MAT_SIZE);
-    assertThat(defaultConfig.audioSessionId).isEqualTo(42);
-    assertThat(defaultConfig.isTunneling).isFalse();
-    assertThat(defaultConfig.isOffload).isFalse();
-    assertThat(defaultConfig.usePlaybackParameters).isFalse();
-
-    OutputConfig customConfig =
-        TrueHdMatAudioOutput.getOutputConfig(
-            new FormatConfig.Builder(trueHdFormat)
-                .setPreferredBufferSize(500_000)
-                .setEnableTunneling(true)
-                .setAudioSessionId(99)
-                .build());
-
-    assertThat(customConfig.bufferSize).isEqualTo(500_000);
-    assertThat(customConfig.isTunneling).isTrue();
-    assertThat(customConfig.audioSessionId).isEqualTo(99);
   }
 
   @Test

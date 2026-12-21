@@ -41,9 +41,8 @@ import java.nio.ShortBuffer;
  * #append(ShortBuffer)}, or {@link #pad(int)} are stored in little-endian 16-bit order inside a
  * direct {@link ByteBuffer} exposed as a read-only view via {@link #getByteBuffer()}.
  *
- * <p>Instances also track an associated presentation timestamp ({@link #getPtsUs()}), support
- * rolling back partial writes with {@link #mark()} and {@link #reset()}, and can be reused via
- * {@link #clear()}. This class is not thread-safe.
+ * <p>Instances also track an associated presentation timestamp ({@link #getPtsUs()}) and can be
+ * reused via {@link #clear()}. This class is not thread-safe.
  */
 public class MatPacket {
     /**
@@ -247,7 +246,7 @@ public class MatPacket {
             if (firstPayload.position() == 0) {
                 bytes = headerSize;
             }
-            bytes += append(shortBuffer, firstPayload);
+            bytes += Iec61937Util.append(shortBuffer, firstPayload);
             if (firstPayload.hasRemaining()) {
                 return bytes;
             } else {
@@ -255,7 +254,7 @@ public class MatPacket {
             }
         }
         if (shortBuffer.hasRemaining() && secondPayload.hasRemaining()) {
-            bytes += append(shortBuffer, secondPayload);
+            bytes += Iec61937Util.append(shortBuffer, secondPayload);
             if (!secondPayload.hasRemaining()) {
                 bytes += footerSize;
             }
@@ -301,24 +300,4 @@ public class MatPacket {
         return roPacket.capacity();
     }
 
-    /**
-     * Copies as many 16-bit shorts as will fit from {@code source} into {@code target}, relying on
-     * {@link ShortBuffer#put(ShortBuffer)} to handle byte-order conversion.
-     *
-     * @param source The source buffer; {@code source.limit()} must equal {@code source.capacity()}.
-     * @param target The destination buffer.
-     * @return The number of payload bytes (twice the number of shorts) copied.
-     */
-    private static int append(ShortBuffer source, ShortBuffer target) {
-        int sourceRemaining = source.remaining();
-        int transferShorts = Math.min(sourceRemaining, target.remaining());
-        if (sourceRemaining > transferShorts) {
-            source.limit(source.position() + transferShorts);
-            target.put(source);
-            source.limit(source.capacity());
-        } else {
-            target.put(source);
-        }
-        return transferShorts * 2;
-    }
 }

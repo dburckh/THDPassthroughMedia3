@@ -25,7 +25,6 @@ import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Clock;
 import androidx.media3.common.util.UnstableApi;
-import java.nio.ByteBuffer;
 import java.util.Objects;
 
 /**
@@ -37,10 +36,13 @@ import java.util.Objects;
  */
 @UnstableApi
 public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputProvider {
-  private static final short SYNC_WORD_1 = (short) 0xF872;
-  private static final short SYNC_WORD_2 = 0x4E1F;
 
-  @Nullable private final AudioManager audioManager;
+  // This is a hack necessary because I don't have access to the FormatConfig in getOutputConfig()
+  // This is overridden with the correct value in TrueHdMatAudioOutput
+  public static final int CHANNEL_MASK_IEC61937 = -1;
+
+  @Nullable
+  private final AudioManager audioManager;
   private Clock clock;
 
   /**
@@ -56,7 +58,7 @@ public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputP
   /**
    * Creates an instance.
    *
-   * @param context The {@link Context}.
+   * @param context             The {@link Context}.
    * @param audioOutputProvider The {@link AudioOutputProvider} for formats other than TrueHD.
    */
   public PassthroughAudioOutputProvider(Context context, AudioOutputProvider audioOutputProvider) {
@@ -68,26 +70,49 @@ public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputP
 
   @Override
   public FormatSupport getFormatSupport(FormatConfig formatConfig) {
-    if (isTrueHd(formatConfig.format) && isTrueHdIec61937Supported(formatConfig)) {
-      return new FormatSupport.Builder().setFormatSupportLevel(FORMAT_SUPPORTED_DIRECTLY).build();
+    int passthroughFormat = getPassthroughFormat(formatConfig.format);
+    if (passthroughFormat != C.ENCODING_INVALID) {
+      if (isIec61937Supported(passthroughFormat)) {
+        return new FormatSupport.Builder().setFormatSupportLevel(FORMAT_SUPPORTED_DIRECTLY).build();
+      }
     }
     return super.getFormatSupport(formatConfig);
   }
 
   @Override
   public OutputConfig getOutputConfig(FormatConfig formatConfig) throws ConfigurationException {
-    Format format = formatConfig.format;
-    if (isTrueHd(format) && isTrueHdIec61937Supported(formatConfig)) {
-      return TrueHdMatAudioOutput.getOutputConfig(formatConfig);
+    int passthroughFormat = getPassthroughFormat(formatConfig.format);
+    if (passthroughFormat != C.ENCODING_INVALID) {
+      if (isIec61937Supported(passthroughFormat)) {
+        return new OutputConfig.Builder()
+            .setEncoding(passthroughFormat)
+            .setSampleRate(formatConfig.format.sampleRate)
+            .setChannelMask(CHANNEL_MASK_IEC61937)
+            .setBufferSize(
+                formatConfig.preferredBufferSize != C.LENGTH_UNSET
+                    ? formatConfig.preferredBufferSize
+                    // 125ms
+                    : (Iec61937Util.getBytesPerSecond(formatConfig.format.sampleRate) / 8))
+            .setAudioSessionId(formatConfig.audioSessionId)
+            .setAudioAttributes(formatConfig.audioAttributes)
+            .setVirtualDeviceId(formatConfig.virtualDeviceId)
+            .setIsTunneling(formatConfig.enableTunneling)
+            .setIsOffload(false)
+            .setUsePlaybackParameters(false)
+            .build();
+      }
     }
     return super.getOutputConfig(formatConfig);
   }
 
   @Override
   public AudioOutput getAudioOutput(OutputConfig config) throws InitializationException {
-    if (config.encoding == C.ENCODING_DOLBY_TRUEHD &&
-        config.channelMask == TrueHdMatAudioOutput.CHANNEL_MASK_IEC61937) {
-      return TrueHdMatAudioOutput.create(config, /* capabilityChangeListener= */ null, clock);
+    if (config.channelMask == CHANNEL_MASK_IEC61937) {
+      if (config.encoding == C.ENCODING_DOLBY_TRUEHD) {
+        return TrueHdMatAudioOutput.create(config, /* capabilityChangeListener= */ null, clock);
+      } else if (config.encoding == C.ENCODING_DTS_HD) {
+        return DtsHdAudioOutput.create(config, /* capabilityChangeListener= */ null, clock);
+      }
     }
     return super.getAudioOutput(config);
   }
@@ -98,24 +123,21 @@ public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputP
     super.setClock(clock);
   }
 
-  private boolean isTrueHdIec61937Supported(FormatConfig formatConfig) {
+  private boolean isIec61937Supported(final int audioFormat) {
     if (audioManager != null) {
       AudioDeviceInfo[] infos = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
       if (infos != null) {
         for (AudioDeviceInfo info : infos) {
-          boolean trueHd = false;
+          boolean formatSupported = false;
           boolean iec61937 = false;
           for (int encoding : info.getEncodings()) {
-            switch (encoding) {
-              case AudioFormat.ENCODING_DOLBY_TRUEHD:
-                trueHd = true;
-                break;
-              case AudioFormat.ENCODING_IEC61937:
-                iec61937 = true;
-                break;
+            if (encoding == audioFormat) {
+              formatSupported = true;
+            } else if (encoding == AudioFormat.ENCODING_IEC61937) {
+              iec61937 = true;
             }
           }
-          if (trueHd && iec61937) {
+          if (formatSupported && iec61937) {
             return true;
           }
         }
@@ -123,20 +145,14 @@ public final class PassthroughAudioOutputProvider extends ForwardingAudioOutputP
     }
     return false;
   }
-  public static byte[] getIec61937Header(short type, short payloadLen) {
-    byte[] buffer = new byte[8];
-    ByteBuffer byteBuffer = ByteBuffer.wrap(buffer);
-    byteBuffer.putShort(SYNC_WORD_1);
-    byteBuffer.putShort(SYNC_WORD_2);
-    byteBuffer.putShort(type);
-    byteBuffer.putShort(payloadLen);
-    return buffer;
-  }
-  public static int getIecSampleRate(int sampleRate) {
-    return sampleRate % 44100 == 0 ? 176_400 : 192_000;
-  }
 
-  private static boolean isTrueHd(Format format) {
-    return Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_TRUEHD);
+  private static int getPassthroughFormat(Format format) {
+    if (Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_TRUEHD)) {
+      return C.ENCODING_DOLBY_TRUEHD;
+    } else if (Objects.equals(format.sampleMimeType, MimeTypes.AUDIO_DTS_HD)) {
+      return C.ENCODING_DTS_HD;
+    } else {
+      return C.ENCODING_INVALID;
+    }
   }
 }

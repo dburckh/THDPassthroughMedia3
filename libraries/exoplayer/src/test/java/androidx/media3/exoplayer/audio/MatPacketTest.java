@@ -46,7 +46,7 @@ public final class MatPacketTest {
   private static final int ZERO_BUFFER_BYTES = 192_000 * 8 * 2 / 1200 * 4;
   private static final int IEC61937_MAT_FRAME_SIZE = 61_440;
   private static final byte[] IEC61937_HEADER =
-      PassthroughAudioOutputProvider.getIec61937Header(
+      Iec61937Util.getIec61937Header(
           TrueHdMatAudioOutput.TYPE_TRUEHD, (short) MatPacket.MAT_PACKET_SIZE);
   private static final byte[] IEC61937_FOOTER = new byte[8];
 
